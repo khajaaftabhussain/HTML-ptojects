@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Virtual Air Drawing — MediaPipe + JS</title>
+  <style>
+    :root{
+      --bg: #0f1724;
+      --panel: rgba(255,255,255,0.06);
+      --accent: #60a5fa;
+      --glass: rgba(255,255,255,0.06);
+    }
+    html,body{height:100%;margin:0;font-family:Inter,Segoe UI,Roboto,system-ui,Arial;}
+    body{
+      display:flex;
+      align-items:center;
+      justify-content:center;
+      background:
+        linear-gradient(180deg, #071025 0%, #0b1220 100%);
+      color:#e6eef8;
+    }
+
+    .app {
+      width:960px;
+      max-width:96vw;
+      height:640px;
+      max-height:86vh;
+      background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));
+      border-radius:12px;
+      box-shadow: 0 10px 30px rgba(2,6,23,0.7);
+      overflow:hidden;
+      display:grid;
+      grid-template-columns: 1fr 300px;
+      gap:0;
+    }
+
+    /* Left: video + drawing */
+    .stage {
+      position:relative;
+      background: #000;
+      overflow:hidden;
+    }
+
+    video#input_video{
+      position:absolute;
+      inset:0;
+      width:100%;
+      height:100%;
+      object-fit:cover;
+      transform: scaleX(-1); /* mirror for natural interaction */
+      display:block;
+    }
+
+    canvas#drawCanvas, canvas#overlay {
+      position:absolute;
+      left:0; top:0;
+      width:100%; height:100%;
+      pointer-events:none;
+      transform: scaleX(-1); /* mirror the canvas to match video */
+    }
+
+    /* Right: controls */
+    .controls {
+      padding:18px;
+      display:flex;
+      flex-direction:column;
+      gap:12px;
+      background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));
+      border-left:1px solid rgba(255,255,255,0.03);
+    }
+
+    .brand {
+      display:flex; gap:10px; align-items:center;
+    }
+    .brand .logo {
+      width:40px; height:40px; border-radius:8px;
+      background: linear-gradient(135deg,var(--accent), #3b82f6);
+      display:flex; align-items:center; justify-content:center;
+      font-weight:700; color:#021428; font-size:18px;
+      box-shadow:0 6px 14px rgba(59,130,246,0.18);
+    }
+    h1{font-size:16px;margin:0 0 6px 0}
+    p.lead{margin:0;color:#bcd3f8;font-size:13px}
+
+    .control-row{display:flex; gap:8px; align-items:center; flex-wrap:wrap;}
+    label{font-size:13px;color:#cfe3ff}
+    input[type=range]{width:100%}
+    button {
+      background:var(--accent);
+      border:none;
+      color:#041226;
+      padding:8px 12px;
+      border-radius:8px;
+      cursor:pointer;
+      font-weight:600;
+      box-shadow:0 6px 14px rgba(96,165,250,0.12);
+    }
+    button.ghost{
+      background:transparent;color:#bcd3f8;border:1px solid rgba(255,255,255,0.04);box-shadow:none;
+    }
+    .small {padding:6px 10px; font-size:13px}
+    .meta {font-size:12px;color:#9bb7ff; margin-top:auto; text-align:center}
+
+    .tips {font-size:13px;color:#cfe3ff;background:var(--panel);padding:10px;border-radius:8px}
+    .status{font-size:13px;color:#bcd3f8}
+
+    .row-between{display:flex;justify-content:space-between;align-items:center}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="stage">
+      <video id="input_video" autoplay playsinline></video>
+      <canvas id="overlay"></canvas> <!-- for landmarks & pointer -->
+      <canvas id="drawCanvas"></canvas> <!-- persistent drawing -->
+    </div>
+
+    <div class="controls">
+      <div class="brand">
+        <div class="logo">AD</div>
+        <div>
+          <h1>Air Draw</h1>
+          <p class="lead">Draw in the air using your index finger — MediaPipe Hands + JS</p>
+        </div>
+      </div>
+
+      <div class="control-row">
+        <label for="color">Color</label>
+        <input id="color" type="color" value="#ff3b3b">
+      </div>
+
+      <div class="control-row">
+        <label for="size">Brush</label>
+        <input id="size" type="range" min="2" max="40" value="6">
+      </div>
+
+      <div class="control-row">
+        <button id="clear" class="small ghost">Clear</button>
+        <button id="save" class="small">Save</button>
+        <button id="toggleCam" class="small ghost">Stop Camera</button>
+      </div>
+
+      <div class="tips">
+        <strong>Gesture to draw:</strong><br>
+        Keep <em>index finger up</em> and <em>middle finger down</em> to draw. Make a fist to stop/erase pointer.
+      </div>
+
+      <div class="status">
+        <div class="row-between"><span>Pointer:</span><span id="pointerState">—</span></div>
+        <div class="row-between"><span>FPS:</span><span id="fps">0</span></div>
+      </div>
+
+      <div class="meta">Works best in good light. Use Chrome / Edge. Camera uses mirrored view for natural motion.</div>
+    </div>
+  </div>
+
+  <!-- MediaPipe Hands JS (CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+  // --- helpers & setup ---
+  const video = document.getElementById('input_video');
+  const overlay = document.getElementById('overlay');
+  const drawCanvas = document.getElementById('drawCanvas');
+  const overlayCtx = overlay.getContext('2d');
+  const drawCtx = drawCanvas.getContext('2d');
+
+  const colorEl = document.getElementById('color');
+  const sizeEl = document.getElementById('size');
+  const clearBtn = document.getElementById('clear');
+  const saveBtn = document.getElementById('save');
+  const toggleCamBtn = document.getElementById('toggleCam');
+  const pointerStateEl = document.getElementById('pointerState');
+  const fpsEl = document.getElementById('fps');
+
+  let camActive = true;
+  let camera = null;
+  let lastTime = performance.now();
+  let lastPos = null;
+  let drawing = false; // true when gesture indicates drawing
+  let smoothing = 0.75; // smoothing factor for pointer motion
+  let scaleX = 1, scaleY = 1; // for coordinate scaling if video size differs
+
+  // set canvas size to match video element size
+  function resizeCanvases() {
+    const rect = video.getBoundingClientRect();
+    overlay.width = rect.width;
+    overlay.height = rect.height;
+    drawCanvas.width = rect.width;
+    drawCanvas.height = rect.height;
+  }
+
+  // drawing functions
+  function startStroke(x,y){
+    drawCtx.beginPath();
+    drawCtx.moveTo(x,y);
+  }
+  function drawLine(fromX,fromY,toX,toY,strokeWidth,strokeStyle){
+    drawCtx.lineJoin = drawCtx.lineCap = 'round';
+    drawCtx.strokeStyle = strokeStyle;
+    drawCtx.lineWidth = strokeWidth;
+    drawCtx.beginPath();
+    drawCtx.moveTo(fromX,fromY);
+    drawCtx.lineTo(toX,toY);
+    drawCtx.stroke();
+  }
+
+  // clear drawing
+  clearBtn.addEventListener('click', ()=> {
+    drawCtx.clearRect(0,0,drawCanvas.width,drawCanvas.height);
+  });
+
+  // save image
+  saveBtn.addEventListener('click', ()=>{
+    const link = document.createElement('a');
+    link.download = 'air-draw.png';
+    // combine video background? we only save the drawing canvas (transparent) over black bg for simplicity
+    // create temp canvas
+    const tmp = document.createElement('canvas');
+    tmp.width = drawCanvas.width; tmp.height = drawCanvas.height;
+    const tctx = tmp.getContext('2d');
+    // background
+    tctx.fillStyle = '#071025';
+    tctx.fillRect(0,0,tmp.width,tmp.height);
+    // draw the drawing
+    tctx.drawImage(drawCanvas,0,0);
+    link.href = tmp.toDataURL('image/png');
+    link.click();
+  });
+
+  // toggle camera
+  toggleCamBtn.addEventListener('click', ()=>{
+    if(camActive){
+      if(camera) camera.stop();
+      toggleCamBtn.textContent = 'Start Camera';
+      camActive = false;
+    } else {
+      startCamera();
+      toggleCamBtn.textContent = 'Stop Camera';
+      camActive = true;
+    }
+  });
+
+  // --- MediaPipe Hands setup ---
+  const hands = new Hands({
+    locateFile: (file) => {
+      return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }
+  });
+
+  hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.7,
+    minTrackingConfidence: 0.6
+  });
+
+  hands.onResults(onResults);
+
+  // camera utils: uses the <video> element
+  function startCamera(){
+    const constraints = { video: { width: 1280, height: 720, facingMode: "user" }, audio: false };
+    camera = new Camera(video, {
+      onFrame: async () => {
+        await hands.send({image: video});
+      },
+      width: 1280,
+      height: 720,
+    });
+    camera.start();
+  }
+
+  // Begin
+  startCamera();
+
+  // called when Hands has results
+  function onResults(results){
+    // ensure canvases match video size
+    if(video.videoWidth && video.videoHeight){
+      // compute display size of video element
+      const vw = video.getBoundingClientRect().width;
+      const vh = video.getBoundingClientRect().height;
+      if (overlay.width !== vw || overlay.height !== vh) {
+        resizeCanvases();
+      }
+    }
+
+    // clear overlay
+    overlayCtx.clearRect(0,0,overlay.width,overlay.height);
+
+    // FPS
+    const now = performance.now();
+    const fps = Math.round(1000 / (now - lastTime));
+    lastTime = now;
+    fpsEl.textContent = fps;
+
+    if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0){
+      pointerStateEl.textContent = 'No hand';
+      drawing = false;
+      lastPos = null;
+      return;
+    }
+
+    const landmarks = results.multiHandLandmarks[0]; // array of 21 landmarks
+    // landmarks are normalized [0..1], origin top-left; x increases to right, y increases down.
+    // Because we mirror video with scaleX(-1), we want to flip X coordinate to match visual movement.
+    // Convert to overlay canvas coordinates:
+    function toCanvasCoord(landmark){
+      const x = landmark.x * overlay.width;
+      const y = landmark.y * overlay.height;
+      return {x: overlay.width - x, y}; // mirror X for natural interaction
+    }
+
+    // draw small overlay of landmarks & connections for UX
+    drawConnectionsAndLandmarks(landmarks);
+
+    // pointer = index finger tip (landmark 8)
+    const idxTip = toCanvasCoord(landmarks[8]);
+    const idxPIP = toCanvasCoord(landmarks[6]);
+    const midTip = toCanvasCoord(landmarks[12]);
+
+    // decide gesture: simple heuristic
+    // index up: tip.y < pip.y  (smaller y is higher on screen)
+    // middle up: tip.y < pip.y
+    const indexUp = idxTip.y + 8 < idxPIP.y;
+    const middleUp = (midTip.y + 8 < toCanvasCoord(landmarks[10]).y);
+
+    // gesture: draw when indexUp && !middleUp
+    const shouldDraw = indexUp && !middleUp;
+
+    // pointer state for display
+    pointerStateEl.textContent = shouldDraw ? 'Drawing' : (indexUp ? 'Pointing (not drawing)' : 'Idle');
+
+    // smoothing pointer motion
+    let px = idxTip.x, py = idxTip.y;
+    if (lastPos){
+      px = lastPos.x * smoothing + px * (1 - smoothing);
+      py = lastPos.y * smoothing + py * (1 - smoothing);
+    }
+
+    // If drawing, draw a line from lastPos to current
+    if (shouldDraw) {
+      const brush = parseInt(sizeEl.value, 10);
+      const color = colorEl.value;
+      if (!lastPos) {
+        startStroke(px,py);
+      } else {
+        drawLine(lastPos.x, lastPos.y, px, py, brush, color);
+      }
+    } else {
+      // if not drawing, begin a new stroke next time
+      // Optionally: draw a small cursor circle on overlay
+    }
+
+    // show pointer cursor on overlay
+    overlayCtx.beginPath();
+    overlayCtx.fillStyle = shouldDraw ? 'rgba(255,100,100,0.95)' : 'rgba(200,200,200,0.5)';
+    overlayCtx.arc(px, py, Math.max(4, parseInt(sizeEl.value)/2 + 2), 0, Math.PI*2);
+    overlayCtx.fill();
+
+    // update lastPos - if hand lost next frame, we null it
+    lastPos = {x: px, y: py};
+
+  } // onResults end
+
+  // draw landmark & connections helper (overlay)
+  function drawConnectionsAndLandmarks(landmarks){
+    overlayCtx.save();
+    overlayCtx.clearRect(0,0,overlay.width,overlay.height);
+    overlayCtx.lineWidth = 2;
+
+    // connections from Mediapipe hand connections (hard-coded pairs)
+    const CONS = [
+      [0,1],[1,2],[2,3],[3,4],      // thumb
+      [0,5],[5,6],[6,7],[7,8],      // index
+      [5,9],[9,10],[10,11],[11,12], // middle
+      [9,13],[13,14],[14,15],[15,16], // ring
+      [13,17],[17,18],[18,19],[19,20], // pinky
+      [0,17] // palm base
+    ];
+
+    // draw connections
+    overlayCtx.strokeStyle = 'rgba(150,180,255,0.6)';
+    for (let c of CONS){
+      const a = toCanvas(landmarks[c[0]]);
+      const b = toCanvas(landmarks[c[1]]);
+      overlayCtx.beginPath();
+      overlayCtx.moveTo(a.x, a.y);
+      overlayCtx.lineTo(b.x, b.y);
+      overlayCtx.stroke();
+    }
+
+    // draw landmarks
+    for (let i=0;i<landmarks.length;i++){
+      const p = toCanvas(landmarks[i]);
+      overlayCtx.beginPath();
+      overlayCtx.fillStyle = (i===8 ? 'rgba(255,80,80,0.95)' : 'rgba(180,220,255,0.9)');
+      overlayCtx.arc(p.x, p.y, i===8 ? 6 : 4, 0, Math.PI*2);
+      overlayCtx.fill();
+    }
+
+    overlayCtx.restore();
+
+    function toCanvas(lm){
+      return {x: overlay.width - lm.x * overlay.width, y: lm.y * overlay.height};
+    }
+  }
+
+  // drawLine that writes to persistent draw canvas
+  function drawLine(fromX, fromY, toX, toY, strokeWidth, strokeStyle){
+    drawCtx.lineJoin = drawCtx.lineCap = 'round';
+    drawCtx.strokeStyle = strokeStyle;
+    drawCtx.lineWidth = strokeWidth;
+    drawCtx.beginPath();
+    drawCtx.moveTo(fromX, fromY);
+    drawCtx.lineTo(toX, toY);
+    drawCtx.stroke();
+  }
+
+  // handle window resize to keep canvases in sync
+  window.addEventListener('resize', resizeCanvases);
+  // Also try once video size is ready
+  video.addEventListener('loadedmetadata', resizeCanvases);
+  </script>
+</body>
+</html>

@@ -1,0 +1,401 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>XOX (Tic-Tac-Toe) — Play with Hand Gestures</title>
+  <style>
+    body { margin:0; font-family: Arial, Helvetica, sans-serif; background:#111827; color:#e6eef8;
+           display:flex; gap:20px; padding:18px; height:100vh; box-sizing:border-box; }
+    #left { width:700px; }
+    #container { position:relative; width:640px; height:480px; background:#000; border-radius:10px; overflow:hidden; }
+    video, canvas { position:absolute; left:0; top:0; width:640px; height:480px; }
+    #ui { margin-top:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    button, select { background:#1f2937; color:#fff; border:0; padding:8px 12px; border-radius:8px; cursor:pointer; }
+    button.active { background:#0ea5e9; }
+    #right { flex:1; max-width:420px; }
+    .card { background:#0b1220; padding:12px; border-radius:8px; margin-bottom:12px; }
+    .big { font-weight:700; font-size:18px; margin-bottom:6px; }
+    .hint { color:#9fb0c8; font-size:13px; }
+    #status { margin-top:8px; color:#9fb0c8; }
+  </style>
+</head>
+<body>
+  <div id="left">
+    <div id="container">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div id="ui">
+      <button id="mode2p" class="active">2-Player</button>
+      <button id="modeAI">Play vs CPU</button>
+      <button id="resetBtn">Reset</button>
+      <div style="margin-left:auto;">
+        <label style="color:#9fb0c8;margin-right:6px">Pinch to place</label>
+      </div>
+    </div>
+
+    <div id="status" class="card">
+      <div class="big">Status</div>
+      <div id="msg">Allow camera & place hand; index finger moves cursor; pinch to place.</div>
+    </div>
+  </div>
+
+  <div id="right">
+    <div class="card">
+      <div class="big">Game Info</div>
+      <div>Current Player: <strong id="currentPlayer">X</strong></div>
+      <div style="margin-top:8px">Hover: move index fingertip. Pinch to place (thumb+index close).</div>
+      <div style="margin-top:8px" class="hint">If you choose "Play vs CPU", you play X and CPU is O.</div>
+    </div>
+
+    <div class="card">
+      <div class="big">Controls</div>
+      <div style="margin-top:8px">
+        Keyboard: <strong>r</strong> = Reset, <strong>1</strong> = 2-Player, <strong>2</strong> = vs CPU.
+      </div>
+    </div>
+  </div>
+
+  <!-- MediaPipe Hands CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+/* ======= Game + Gesture Tic-Tac-Toe ======= */
+/* Canvas layout */
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+canvas.width = 640; canvas.height = 480;
+
+/* UI refs */
+const msgEl = document.getElementById('msg');
+const mode2pBtn = document.getElementById('mode2p');
+const modeAIBtn = document.getElementById('modeAI');
+const resetBtn = document.getElementById('resetBtn');
+const currentPlayerEl = document.getElementById('currentPlayer');
+
+let playMode = '2p'; // '2p' or 'ai'
+mode2pBtn.onclick = ()=>setMode('2p');
+modeAIBtn.onclick = ()=>setMode('ai');
+resetBtn.onclick = resetGame;
+document.addEventListener('keydown', (e)=> {
+  if (e.key === 'r') resetGame();
+  if (e.key === '1') setMode('2p');
+  if (e.key === '2') setMode('ai');
+});
+
+/* Board state: 0..8 indices */
+let board = Array(9).fill(null);
+let current = 'X';
+let gameOver = false;
+
+/* Draw board + markers */
+function drawGrid() {
+  // don't clear whole canvas here; caller controls background draw
+  // board lines
+  ctx.strokeStyle = '#2dd4bf'; ctx.lineWidth = 4;
+  const side = Math.min(canvas.width, canvas.height);
+  const margin = 40;
+  const left = margin, top = margin;
+  const size = Math.min(canvas.width - 2*margin, canvas.height - 2*margin);
+  const cell = size / 3;
+  // store constants for mapping
+  BOARD.left = left; BOARD.top = top; BOARD.cell = cell;
+  // background card
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.fillRect(left-8, top-8, size+16, size+16);
+
+  ctx.beginPath();
+  for (let i=1;i<=2;i++){
+    // vertical
+    ctx.moveTo(left + i*cell, top);
+    ctx.lineTo(left + i*cell, top + size);
+    // horizontal
+    ctx.moveTo(left, top + i*cell);
+    ctx.lineTo(left + size, top + i*cell);
+  }
+  ctx.stroke();
+
+  // draw X/O marks
+  for (let i=0;i<9;i++){
+    const r = cell*0.4;
+    const cx = left + (i%3 + 0.5)*cell;
+    const cy = top + (Math.floor(i/3) + 0.5)*cell;
+    const v = board[i];
+    if (v === 'X') drawX(cx,cy,r);
+    if (v === 'O') drawO(cx,cy,r);
+  }
+}
+
+/* helper draw X and O */
+function drawX(cx,cy,r) {
+  ctx.strokeStyle = '#fb7185'; ctx.lineWidth = 8; ctx.lineCap='round';
+  ctx.beginPath();
+  ctx.moveTo(cx - r, cy - r); ctx.lineTo(cx + r, cy + r);
+  ctx.moveTo(cx + r, cy - r); ctx.lineTo(cx - r, cy + r);
+  ctx.stroke();
+}
+function drawO(cx,cy,r) {
+  ctx.strokeStyle = '#60a5fa'; ctx.lineWidth = 8;
+  ctx.beginPath(); ctx.arc(cx,cy,r,0,Math.PI*2); ctx.stroke();
+}
+
+/* Board mapping */
+const BOARD = { left:40, top:40, cell: (Math.min(canvas.width,canvas.height)-80)/3 };
+
+/* Map pointer (x,y) to board cell index */
+function pointerToCell(x,y) {
+  const bx = x - BOARD.left;
+  const by = y - BOARD.top;
+  if (bx < 0 || by < 0) return null;
+  const col = Math.floor(bx / BOARD.cell);
+  const row = Math.floor(by / BOARD.cell);
+  if (col <0 || col >2 || row <0 || row>2) return null;
+  return row*3 + col;
+}
+
+/* Game logic */
+function placeAt(cell) {
+  if (gameOver) return;
+  if (cell === null) return;
+  if (board[cell] !== null) return;
+  board[cell] = current;
+  // check win
+  const winner = checkWinner(board);
+  if (winner) {
+    gameOver = true;
+    msgEl.textContent = `Winner: ${winner}`;
+    currentPlayerEl.textContent = '-';
+    return;
+  }
+  if (board.every(v=>v!==null)) {
+    gameOver = true;
+    msgEl.textContent = 'Tie!';
+    currentPlayerEl.textContent = '-';
+    return;
+  }
+  // next player
+  current = (current === 'X') ? 'O' : 'X';
+  currentPlayerEl.textContent = current;
+  msgEl.textContent = `Player ${current}'s turn`;
+  // if vs AI and it's AI's turn, play
+  if (playMode === 'ai' && current === 'O') {
+    setTimeout(()=> { aiMove(); }, 500);
+  }
+}
+
+/* simple minimax tic-tac-toe for AI (O) */
+function aiMove() {
+  // minimax returns best index for O
+  function minimax(bd, player) {
+    const winner = checkWinner(bd);
+    if (winner === 'O') return {score: 10};
+    if (winner === 'X') return {score: -10};
+    if (bd.every(v=>v!==null)) return {score: 0};
+    const avail = bd.map((v,i)=> v===null ? i : null).filter(x=>x!==null);
+    let best;
+    if (player === 'O') { best = {score: -Infinity}; } else { best = {score: Infinity}; }
+    for (const idx of avail) {
+      const copy = bd.slice(); copy[idx] = player;
+      const res = minimax(copy, player === 'O' ? 'X' : 'O');
+      res.index = idx;
+      if (player === 'O') {
+        if (res.score > best.score) best = res;
+      } else {
+        if (res.score < best.score) best = res;
+      }
+    }
+    return best;
+  }
+  const move = minimax(board.slice(), 'O');
+  if (move && typeof move.index === 'number') {
+    placeAt(move.index);
+    drawGrid();
+  }
+}
+
+/* winner check */
+function checkWinner(bd) {
+  const wins = [
+    [0,1,2],[3,4,5],[6,7,8],
+    [0,3,6],[1,4,7],[2,5,8],
+    [0,4,8],[2,4,6]
+  ];
+  for (const w of wins) {
+    const [a,b,c] = w;
+    if (bd[a] && bd[a] === bd[b] && bd[a] === bd[c]) return bd[a];
+  }
+  return null;
+}
+
+/* reset */
+function resetGame() {
+  board = Array(9).fill(null);
+  current = 'X';
+  gameOver = false;
+  currentPlayerEl.textContent = current;
+  msgEl.textContent = 'Game reset. Your move.';
+  // redraw background and grid
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  drawGrid();
+}
+
+/* set mode */
+function setMode(m) {
+  playMode = m;
+  if (m === '2p') {
+    mode2pBtn.classList.add('active');
+    modeAIBtn.classList.remove('active');
+    msgEl.textContent = '2-Player mode. X starts.';
+  } else {
+    modeAIBtn.classList.add('active');
+    mode2pBtn.classList.remove('active');
+    msgEl.textContent = 'Play vs CPU. You are X. Pinch to place.';
+  }
+  resetGame();
+}
+
+/* ===== Gesture detection with MediaPipe Hands ===== */
+
+/* parameters */
+const PINCH_THRESHOLD = 0.045; // normalized distance threshold for pinch (tweak if needed)
+let pinchCooldown = 0;
+const PINCH_COOLDOWN_MS = 700; // ms between consecutive placements
+
+/* cursor tracking */
+let cursor = { x: canvas.width/2, y: canvas.height/2, cell: null };
+
+/* draw hover cell */
+function drawHover() {
+  if (cursor.cell === null) return;
+  const i = cursor.cell;
+  const cx = BOARD.left + (i%3 + 0.5)*BOARD.cell;
+  const cy = BOARD.top + (Math.floor(i/3) + 0.5)*BOARD.cell;
+  const r = BOARD.cell*0.45;
+  ctx.save();
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.arc(cx,cy,r,0,Math.PI*2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/* mediaPipe setup */
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+hands.setOptions({ maxNumHands:1, modelComplexity:1, minDetectionConfidence:0.6, minTrackingConfidence:0.5 });
+hands.onResults(onResults);
+
+let cameraMP = null;
+try {
+  cameraMP = new Camera(video, {
+    onFrame: async () => { await hands.send({image: video}); },
+    width:640,
+    height:480
+  });
+} catch (err) {
+  console.warn('Camera construction error:', err);
+}
+
+/* helper: normalized landmark to canvas pixel */
+function lmToCanvas(lm) {
+  return { x: lm.x * canvas.width, y: lm.y * canvas.height };
+}
+
+/* onResults handler */
+function onResults(results) {
+  // draw video as subtle background
+  ctx.save();
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if (results.image) {
+    ctx.globalAlpha = 0.18;
+    ctx.drawImage(results.image,0,0,canvas.width,canvas.height);
+    ctx.globalAlpha = 1.0;
+  }
+
+  drawGrid();
+
+  if (results.multiHandLandmarks && results.multiHandLandmarks.length>0) {
+    const lm = results.multiHandLandmarks[0];
+    // index tip = 8, thumb tip = 4
+    const tipIndex = lm[8], tipThumb = lm[4];
+    const pIdx = lmToCanvas(tipIndex), pThumb = lmToCanvas(tipThumb);
+
+    // cursor smoothing: lerp
+    cursor.x = cursor.x * 0.7 + pIdx.x * 0.3;
+    cursor.y = cursor.y * 0.7 + pIdx.y * 0.3;
+    cursor.cell = pointerToCell(cursor.x, cursor.y);
+
+    // draw cursor dot
+    ctx.beginPath();
+    ctx.fillStyle = '#ff6b6b';
+    ctx.arc(cursor.x, cursor.y, 8, 0, Math.PI*2);
+    ctx.fill();
+
+    // draw line between thumb and index for visual feedback
+    ctx.beginPath();
+    ctx.strokeStyle = '#60a5fa';
+    ctx.lineWidth = 3;
+    ctx.moveTo(pIdx.x, pIdx.y); ctx.lineTo(pThumb.x, pThumb.y); ctx.stroke();
+
+    // draw hover
+    drawHover();
+
+    // detect pinch: normalized euclidean distance in landmark space
+    const dx = tipIndex.x - tipThumb.x, dy = tipIndex.y - tipThumb.y;
+    const ndist = Math.hypot(dx,dy);
+    // show small indicator
+    ctx.beginPath();
+    ctx.fillStyle = ndist < PINCH_THRESHOLD ? '#34d399' : '#f97316';
+    ctx.arc(pIdx.x, pIdx.y-18, 6, 0, Math.PI*2); ctx.fill();
+
+    // if pinch and cooldown passed -> place mark
+    const now = Date.now();
+    if (ndist < PINCH_THRESHOLD && (now - pinchCooldown) > PINCH_COOLDOWN_MS) {
+      // place at hovered cell
+      const c = cursor.cell;
+      if (c !== null && board[c] === null && !gameOver) {
+        placeAt(c);
+        pinchCooldown = now;
+      }
+    }
+  } else {
+    // no hand: keep hover null (but keep cursor position)
+    cursor.cell = null;
+  }
+
+  // redraw hover/moves (grid already drawn once)
+  if (cursor.cell !== null) drawHover();
+
+  ctx.restore();
+}
+
+/* start camera and handle permission errors */
+async function startCamera() {
+  if (!cameraMP) {
+    msgEl.textContent = 'Camera unavailable (Camera constructor failed).';
+    return;
+  }
+  try {
+    await cameraMP.start();
+    msgEl.textContent = 'Camera ready — show hand';
+    drawGrid();
+  } catch (e) {
+    msgEl.textContent = 'Camera error: ' + e;
+    console.error('camera start failed:', e);
+  }
+}
+
+/* initialize */
+resetGame();
+setMode('2p');
+startCamera();
+
+/* end of script */
+</script>
+</body>
+</html>
